@@ -1,4 +1,5 @@
 """Descargador local universal de video y audio para usar desde el telefono en la red de casa."""
+import base64
 import glob
 import hashlib
 import hmac
@@ -54,7 +55,7 @@ def load_config(path):
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
                     v = v[1:-1]
                 cfg[k] = v
-    for key in ("PUBLIC_URL", "PIN", "TUNNEL_TOKEN"):
+    for key in ("PUBLIC_URL", "PIN", "TUNNEL_TOKEN", "COOKIES_B64"):
         env_val = os.environ.get(key)
         if env_val is not None and env_val.strip():
             cfg[key] = env_val.strip()
@@ -64,6 +65,29 @@ def load_config(path):
 CONFIG = load_config(CONFIG_PATH)
 PUBLIC_URL = CONFIG.get("PUBLIC_URL", "").rstrip("/")
 ACCESS_PIN = CONFIG.get("PIN", "").strip()
+COOKIES_FILE = None
+
+
+def init_cookies_file():
+    global COOKIES_FILE
+    local_cookies = os.path.join(APP_DIR, "cookies.txt")
+    if os.path.isfile(local_cookies):
+        COOKIES_FILE = local_cookies
+        return
+    b64 = CONFIG.get("COOKIES_B64", "").strip()
+    if b64:
+        try:
+            raw = base64.b64decode(b64)
+            os.makedirs(WORK_DIR, exist_ok=True)
+            path = os.path.join(WORK_DIR, "cookies.txt")
+            with open(path, "wb") as f:
+                f.write(raw)
+            COOKIES_FILE = path
+        except Exception:
+            COOKIES_FILE = None
+
+
+init_cookies_file()
 
 def resolve_ffmpeg_dir():
     if os.path.isfile(os.path.join(LOCAL_FFMPEG_DIR, "ffmpeg.exe")):
@@ -292,7 +316,10 @@ def build_ydl_opts(url, mode, quality, out_dir, progress_hook, pp_hook):
         "no_warnings": True,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [pp_hook],
+        "js_runtimes": {"node": {}, "deno": {}},
     }
+    if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
+        opts["cookiefile"] = COOKIES_FILE
     ffmpeg_dir = FFMPEG_DIR or resolve_ffmpeg_dir()
     if ffmpeg_dir:
         opts["ffmpeg_location"] = ffmpeg_dir
