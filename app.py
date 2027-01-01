@@ -11,10 +11,13 @@ import secrets
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 import zlib
 from urllib.parse import quote, urlparse
@@ -55,7 +58,7 @@ def load_config(path):
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
                     v = v[1:-1]
                 cfg[k] = v
-    for key in ("PUBLIC_URL", "PIN", "TUNNEL_TOKEN", "COOKIES_B64"):
+    for key in ("PUBLIC_URL", "PIN", "TUNNEL_TOKEN", "COOKIES_B64", "COOKIES_TXT"):
         env_val = os.environ.get(key)
         if env_val is not None and env_val.strip():
             cfg[key] = env_val.strip()
@@ -74,17 +77,31 @@ def init_cookies_file():
     if os.path.isfile(local_cookies):
         COOKIES_FILE = local_cookies
         return
+    raw_txt = CONFIG.get("COOKIES_TXT", "").strip()
     b64 = CONFIG.get("COOKIES_B64", "").strip()
-    if b64:
+    raw = None
+    if raw_txt:
+        raw = raw_txt.encode("utf-8")
+    elif b64:
+        if b64.startswith("# Netscape") or b64.startswith("# HTTP Cookie"):
+            raw = b64.encode("utf-8")
+        else:
+            try:
+                clean_b64 = re.sub(r"\s+", "", b64)
+                raw = base64.b64decode(clean_b64)
+            except Exception:
+                raw = None
+    if raw:
         try:
-            raw = base64.b64decode(b64)
             os.makedirs(WORK_DIR, exist_ok=True)
             path = os.path.join(WORK_DIR, "cookies.txt")
             with open(path, "wb") as f:
                 f.write(raw)
             COOKIES_FILE = path
+            return
         except Exception:
-            COOKIES_FILE = None
+            pass
+    COOKIES_FILE = None
 
 
 init_cookies_file()
@@ -269,6 +286,18 @@ def is_tiktok(url):
     return bool(host and (host == "tiktok.com" or host.endswith(".tiktok.com")))
 
 
+def is_youtube(url):
+    host = (urlparse(url).hostname or "").lower()
+    return bool(
+        host
+        and (
+            host in ("youtube.com", "youtu.be")
+            or host.endswith(".youtube.com")
+            or host.endswith(".youtu.be")
+        )
+    )
+
+
 def safe_name(title, ext, fallback="video"):
     s = re.sub(r'[\\/:*?"<>|\r\n]+', " ", title or fallback).strip()
     s = re.sub(r"\s+", " ", s)[:60].strip() or fallback
@@ -339,6 +368,85 @@ def build_ydl_opts(url, mode, quality, out_dir, progress_hook, pp_hook):
     return opts
 
 
+def _stream_download(media_url, dest_path, job_id):
+    req = urllib.request.Request(media_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        with open(dest_path, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if total > 0:
+                    pct = max(0, min(100, int(done * 100 / total)))
+                    update_job(job_id, status="downloading", percent=pct, stage=f"Descargando {pct}%…")
+                else:
+                    update_job(job_id, status="downloading", percent=None, stage="Descargando…")
+
+
+def download_tiktok_fallback(job_id, url, mode, quality, out_dir):
+    update_job(job_id, status="starting", percent=None, stage="Reintentando con respaldo…")
+    api_url = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url, "hd": 1})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        payload = __import__("json").loads(resp.read().decode("utf-8"))
+    if payload.get("code") != 0 or not payload.get("data"):
+        raise RuntimeError(payload.get("msg") or "Respaldo de TikTok no disponible")
+    data = payload["data"]
+    vid_id = str(data.get("id") or "tiktok")
+    title = (data.get("title") or "").strip() or f"TikTok {vid_id}"
+    author_obj = data.get("author") or {}
+    author = author_obj.get("unique_id") or author_obj.get("nickname") or ""
+    thumb = data.get("cover") or data.get("origin_cover") or ""
+    duration = format_duration(data.get("duration"))
+
+    if mode == "audio":
+        music_url = data.get("music") or ""
+        if music_url:
+            path = os.path.join(out_dir, f"{vid_id}.mp3")
+            _stream_download(music_url, path, job_id)
+        else:
+            video_url = data.get("play") or data.get("hdplay")
+            if not video_url:
+                raise RuntimeError("No se encontró pista de audio")
+            tmp_mp4 = os.path.join(out_dir, f"{vid_id}.mp4")
+            _stream_download(video_url, tmp_mp4, job_id)
+            update_job(job_id, status="processing", percent=None, stage="Convirtiendo a MP3…")
+            path = os.path.join(out_dir, f"{vid_id}.mp3")
+            ffmpeg_bin = os.path.join(FFMPEG_DIR, "ffmpeg") if FFMPEG_DIR else "ffmpeg"
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-i", tmp_mp4, "-vn", "-ab", "192k", path],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            os.remove(tmp_mp4)
+        ext = "mp3"
+        quality_label = "MP3"
+    else:
+        video_url = (data.get("play") if quality == "720" else None) or data.get("hdplay") or data.get("play")
+        if not video_url:
+            raise RuntimeError("No se encontró el video sin marca de agua")
+        path = os.path.join(out_dir, f"{vid_id}.mp4")
+        _stream_download(video_url, path, job_id)
+        ext = "mp4"
+        quality_label = "HD" if video_url == data.get("hdplay") else ""
+
+    meta = {
+        "title": title,
+        "author": author,
+        "platform": "TikTok",
+        "thumbnail": thumb,
+        "duration": duration,
+        "size_mb": max(0.1, round(os.path.getsize(path) / 1048576, 1)),
+        "quality_label": quality_label,
+    }
+    return path, safe_name(title, ext, "audio" if mode == "audio" else "video"), meta
+
+
 def run_download(job_id, url, mode, quality):
     with lock:
         job = jobs.get(job_id)
@@ -370,8 +478,37 @@ def run_download(job_id, url, mode, quality):
     opts = build_ydl_opts(url, mode, quality, out_dir, progress_hook, pp_hook)
 
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except Exception as first_err:
+            err_txt = str(first_err)
+            if is_tiktok(url) and any(
+                k in err_txt for k in ("10231", "10204", "Video not available", "IP address is blocked")
+            ):
+                path, name, meta = download_tiktok_fallback(job_id, url, mode, quality, out_dir)
+                update_job(
+                    job_id,
+                    status="done",
+                    percent=100,
+                    stage="Listo",
+                    path=path,
+                    name=name,
+                    meta=meta,
+                )
+                return
+            if (
+                is_youtube(url)
+                and not COOKIES_FILE
+                and any(k in err_txt.lower() for k in ("sign in", "bot", "cookies"))
+            ):
+                update_job(job_id, status="starting", percent=None, stage="Reintentando YouTube…")
+                retry_opts = dict(opts)
+                retry_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv"]}}
+                with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            else:
+                raise
 
         entry = info
         if info and "entries" in info and info["entries"]:
@@ -982,6 +1119,7 @@ if __name__ == "__main__":
     threading.Thread(target=cleanup_loop, daemon=True).start()
     print(f"\n  Abre esto en tu telefono:  {url}", flush=True)
     print(f"  FFmpeg: {FFMPEG_DIR or 'NO ENCONTRADO'}", flush=True)
+    print(f"  Cookies: {'activas' if COOKIES_FILE else 'no configuradas'}", flush=True)
     if qr_text:
         print("\n" + qr_text, flush=True)
     print("", flush=True)
